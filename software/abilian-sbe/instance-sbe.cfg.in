@@ -21,41 +21,102 @@ redis-backup   = ${:backup}/sbe
 font = ${:srv}/font
 fontconfig-cache = ${buildout:directory}/.fontconfig
 
-# Postgresql
+# MariaDB
 
-[postgresql-password]
+[mariadb-password]
 recipe = slapos.cookbook:generate.password
 
-[postgresql-address]
+
+[mariadb-address]
 recipe = slapos.cookbook:free_port
-minimum = 5432
-maximum = 5452
+minimum = 3306
+maximum = 3326
 ip = {{ (ipv4 | list)[0] }}
 
 
-[postgresql]
-recipe = slapos.cookbook:postgres
-bin = {{ parameter_dict['postgresql_location'] }}/bin/
-services = ${directory:services}
-dbname  = sbe
-superuser = sbe
-password = ${postgresql-password:passwd}
-pgdata-directory = ${directory:srv}/postgresql
+[mariadb-conf]
+recipe = slapos.recipe.template:jinja2
+output = ${directory:etc}/mariadb.cnf
+socket = ${directory:run}/mariadb.sock
+data-directory = ${directory:srv}/mariadb
+pid-file = ${directory:run}/mariadb.pid
+error-log = ${directory:log}/mariadb.log
+inline =
+  [mysqld]
+  bind-address = ${mariadb-address:ip}
+  port = ${mariadb-address:port}
+  socket = ${:socket}
+  datadir = ${:data-directory}
+  tmpdir = ${directory:tmp}
+  pid_file = ${:pid-file}
+  log_error = ${:error-log}
+  character-set-server = utf8mb4
+  collation-server = utf8mb4_unicode_ci
+  max_allowed_packet = 64M
 
-ipv4 = ${postgresql-address:ip}
-# disable listening on ipv6
-ipv6 =
-port = ${postgresql-address:port}
+  [client]
+  socket = ${:socket}
+  default-character-set = utf8mb4
+
+  [mysql]
+  socket = ${:socket}
+  default-character-set = utf8mb4
 
 
-[postgres-uri]
-uri = postgresql://${postgresql:superuser}:${postgresql:password}@${postgresql:ipv4}:${postgresql:port}/${postgresql:dbname}
+[mariadb-init-sql]
+recipe = slapos.recipe.template:jinja2
+output = ${directory:etc}/mariadb_init.sql
+dbname = sbe
+user = sbe
+inline =
+  CREATE DATABASE IF NOT EXISTS `${:dbname}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+  CREATE USER IF NOT EXISTS '${:user}'@'localhost' IDENTIFIED BY '${mariadb-password:passwd}';
+  CREATE USER IF NOT EXISTS '${:user}'@'${mariadb-address:ip}' IDENTIFIED BY '${mariadb-password:passwd}';
+  GRANT ALL PRIVILEGES ON `${:dbname}`.* TO '${:user}'@'localhost';
+  GRANT ALL PRIVILEGES ON `${:dbname}`.* TO '${:user}'@'${mariadb-address:ip}';
+  FLUSH PRIVILEGES;
 
 
-[postgresql-binary-link]
+[mariadb-setup-db]
+recipe = slapos.recipe.template:jinja2
+output = ${directory:bin}/mariadb-setup-db
+mode = 700
+url = {{ parameter_dict['mariadb_background_template'] }}
+context =
+  key mariadb_socket mariadb-conf:socket
+  key defaults_file mariadb-conf:output
+  key foreground_script :foreground-script
+  raw extra_options --skip-networking
+foreground-script =
+  {{ parameter_dict['mariadb_location'] }}/bin/mysql --defaults-file='${mariadb-conf:output}' -uroot < '${mariadb-init-sql:output}'
+
+
+[mariadbd-server]
+recipe = slapos.recipe.template:jinja2
+output = ${directory:bin}/mariadbd
+mode = 700
+url = {{ parameter_dict['mariadb_service_template'] }}
+context =
+  key defaults_file mariadb-conf:output
+  key datadir mariadb-conf:data-directory
+  key mariadb_socket mariadb-conf:socket
+  key on_creation mariadb-setup-db:output
+
+
+[mariadb]
+recipe = slapos.cookbook:wrapper
+command-line = ${mariadbd-server:output}
+wrapper-path = ${directory:services}/mariadb
+
+
+[mariadb-uri]
+uri = mysql+pymysql://${mariadb-init-sql:user}:${mariadb-password:passwd}@${mariadb-address:ip}:${mariadb-address:port}/${mariadb-init-sql:dbname}?charset=utf8mb4
+
+
+[mariadb-binary-link]
 recipe = slapos.cookbook:symbolic.link
 target-directory = ${directory:bin}
-link-binary = ${postgresql:bin}/postgres ${postgresql:bin}/psql
+link-binary = {{ parameter_dict['mariadb_location'] }}/bin/mariadb {{ parameter_dict['mariadb_location'] }}/bin/mariadb-dump
 
 
 [service-redis]
@@ -177,7 +238,7 @@ environment =
   PATH={{ parameter_dict['imagemagick'] }}/bin:{{ parameter_dict['nodejs'] }}/bin:{{ parameter_dict['coreutils'] }}/bin
   FLASK_SERVER_NAME = ${request-sbe-frontend:connection-domain}
   FLASK_SECRET_KEY="zzzsdqlfkjhqldsfjhoiertzoetryi"
-  FLASK_SQLALCHEMY_DATABASE_URI=${postgres-uri:uri}
+  FLASK_SQLALCHEMY_DATABASE_URI=${mariadb-uri:uri}
   FLASK_DEBUG=1
   FLASK_MAIL_DEBUG=1
   FLASK_MAIL_SENDER=sbe-server@abilian.com
@@ -253,8 +314,8 @@ extends = {{ template_monitor }}
 parts =
   publish-connection-information
 
-  postgresql
-  postgresql-binary-link
+  mariadb
+  mariadb-binary-link
 
   service-redis
   redis-promise
