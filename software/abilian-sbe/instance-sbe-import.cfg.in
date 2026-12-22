@@ -1,0 +1,182 @@
+[buildout]
+extends =
+  {{ pbsready_import_cfg }}
+
+parts +=
+  mariadb
+  mariadb-binary-link
+  sbe-restore
+  sbe-last-backup
+
+eggs-directory = {{ eggs_directory }}
+develop-eggs-directory = {{ develop_eggs_directory }}
+offline = true
+
+[slap-parameter]
+namebase = {{ slapparameter_dict.get('namebase', 'sbe') }}
+
+[resilient-publish-connection-parameter]
+monitor-base-url = ${monitor-publish-parameters:monitor-base-url}
+monitor-url = ${monitor-publish-parameters:monitor-url}
+monitor-user = ${monitor-publish-parameters:monitor-user}
+monitor-password = ${monitor-publish-parameters:monitor-password}
+
+[directory]
+etc = ${rootdirectory:etc}
+bin = ${rootdirectory:bin}
+srv = ${rootdirectory:srv}
+var = ${rootdirectory:var}
+run = ${basedirectory:run}
+log = ${basedirectory:log}
+services = ${basedirectory:services}
+tmp = ${:srv}/tmp
+
+# MariaDB backup instance
+
+[mariadb-password]
+recipe = slapos.cookbook:generate.password
+
+[mariadb-address]
+recipe = slapos.cookbook:free_port
+minimum = 3306
+maximum = 3326
+ip = {{ (ipv4 | list)[0] }}
+
+[mariadb-conf]
+recipe = slapos.recipe.template:jinja2
+output = ${directory:etc}/mariadb.cnf
+socket = ${directory:run}/mariadb.sock
+data-directory = ${directory:srv}/mariadb
+pid-file = ${directory:run}/mariadb.pid
+error-log = ${directory:log}/mariadb.log
+inline =
+  [mysqld]
+  bind-address = ${mariadb-address:ip}
+  port = ${mariadb-address:port}
+  socket = ${:socket}
+  datadir = ${:data-directory}
+  tmpdir = ${directory:tmp}
+  pid_file = ${:pid-file}
+  log_error = ${:error-log}
+  character-set-server = utf8mb4
+  collation-server = utf8mb4_unicode_ci
+  max_allowed_packet = 64M
+
+  [client]
+  socket = ${:socket}
+  default-character-set = utf8mb4
+
+  [mysql]
+  socket = ${:socket}
+  default-character-set = utf8mb4
+
+[mariadb-init-sql]
+recipe = slapos.recipe.template:jinja2
+output = ${directory:etc}/mariadb_init.sql
+dbname = sbe
+user = sbe
+inline =
+  CREATE DATABASE IF NOT EXISTS `${:dbname}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+  CREATE USER IF NOT EXISTS '${:user}'@'localhost' IDENTIFIED BY '${mariadb-password:passwd}';
+  CREATE USER IF NOT EXISTS '${:user}'@'${mariadb-address:ip}' IDENTIFIED BY '${mariadb-password:passwd}';
+  GRANT ALL PRIVILEGES ON `${:dbname}`.* TO '${:user}'@'localhost';
+  GRANT ALL PRIVILEGES ON `${:dbname}`.* TO '${:user}'@'${mariadb-address:ip}';
+  FLUSH PRIVILEGES;
+
+[mariadb-setup-db]
+recipe = slapos.recipe.template:jinja2
+output = ${directory:bin}/mariadb-setup-db
+mode = 700
+url = {{ mariadb_background_template }}
+context =
+  key mariadb_socket mariadb-conf:socket
+  key defaults_file mariadb-conf:output
+  key foreground_script :foreground-script
+  raw extra_options --skip-networking
+foreground-script =
+  {{ mariadb_location }}/bin/mysql --defaults-file='${mariadb-conf:output}' -uroot < '${mariadb-init-sql:output}'
+
+[mariadbd-server]
+recipe = slapos.recipe.template:jinja2
+output = ${directory:bin}/mariadbd
+mode = 700
+url = {{ mariadb_service_template }}
+context =
+  key defaults_file mariadb-conf:output
+  key datadir mariadb-conf:data-directory
+  key mariadb_socket mariadb-conf:socket
+  key on_creation mariadb-setup-db:output
+
+[mariadb]
+recipe = slapos.cookbook:wrapper
+command-line = ${mariadbd-server:output}
+wrapper-path = ${directory:services}/mariadb
+
+[mariadb-binary-link]
+recipe = slapos.cookbook:symbolic.link
+target-directory = ${directory:bin}
+link-binary = {{ mariadb_location }}/bin/mariadb {{ mariadb_location }}/bin/mariadb-dump
+
+[importer]
+wrapper = ${sbe-import-script:output}
+
+[sbe-import-script]
+recipe = slapos.recipe.template:jinja2
+output = ${directory:bin}/sbe-import-script
+mode = 700
+inline =
+  #!{{ dash }}/bin/dash
+  set -e
+  export PATH='{{ coreutils }}/bin:{{ gzip_location }}/bin'
+  DUMP='${directory:backup}/mariadb.sql.gz'
+  if [ ! -f "$DUMP" ]; then
+    echo "No mariadb.sql.gz dump found yet in ${directory:backup}"
+    exit 0
+  fi
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    if [ -S '${mariadb-conf:socket}' ]; then
+      break
+    fi
+    sleep 1
+  done
+  gzip -dc "$DUMP" \
+    | '{{ mariadb_location }}/bin/mariadb' --defaults-file='${mariadb-conf:output}' -uroot
+  date -Iseconds > '${directory:srv}/last_restore'
+
+[sbe-restore]
+recipe = slapos.recipe.template:jinja2
+output = ${directory:bin}/sbe-restore
+mode = 700
+inline =
+  #!{{ dash }}/bin/dash
+  set -e
+  exec '${sbe-import-script:output}'
+
+[sbe-last-backup]
+recipe = slapos.recipe.template:jinja2
+output = ${directory:bin}/sbe-last-backup
+mode = 700
+inline =
+  #!{{ dash }}/bin/dash
+  set -e
+  export PATH='{{ coreutils }}/bin'
+  DUMP='${directory:backup}/mariadb.sql.gz'
+  if [ -f "$DUMP" ]; then
+    echo "Last received dump: $(stat -c '%y (%s bytes)' "$DUMP")"
+  else
+    echo "Last received dump: none ($DUMP not found)"
+  fi
+  MARKER='${directory:srv}/last_restore'
+  if [ -f "$MARKER" ]; then
+    echo "Last MariaDB restore: $(cat "$MARKER")"
+  else
+    echo "Last MariaDB restore: never"
+  fi
+  DIFF='${basedirectory:backup}/backup.diff'
+  if [ -f "$DIFF" ]; then
+    if [ "$(wc -l < "$DIFF")" -eq 0 ]; then
+      echo "Backup integrity: OK"
+    else
+      echo "Backup integrity: MISMATCH (see $DIFF)"
+    fi
+  fi

@@ -1,0 +1,67 @@
+[buildout]
+extends =
+  {{ sbe_instance_cfg }}
+  {{ pbsready_export_cfg }}
+
+parts +=
+  sbe-backup
+  sbe-last-backup
+
+[slap-parameter]
+namebase = {{ slapparameter_dict.get('namebase', 'sbe') }}
+
+[exporter]
+wrapper = ${sbe-export-script:output}
+
+[sbe-export-script]
+recipe = slapos.recipe.template:jinja2
+output = ${directory:bin}/sbe-export-script
+mode = 700
+inline =
+  #!{{ dash }}/bin/dash
+  set -e
+  export PATH='{{ coreutils }}/bin:{{ gzip_location }}/bin'
+  mkdir -p '${directory:backup}'
+  '{{ mariadb_location }}/bin/mariadb-dump' \
+    --defaults-file='${mariadb-conf:output}' \
+    -uroot \
+    --single-transaction --quick --databases '${mariadb-init-sql:dbname}' \
+    | gzip -c > '${directory:backup}/mariadb.sql.gz.tmp'
+  mv -f '${directory:backup}/mariadb.sql.gz.tmp' '${directory:backup}/mariadb.sql.gz'
+  cd '${directory:backup}'
+  sha256sum ./mariadb.sql.gz > backup.signature
+
+[sbe-backup]
+recipe = slapos.recipe.template:jinja2
+output = ${directory:bin}/sbe-backup
+mode = 700
+inline =
+  #!{{ dash }}/bin/dash
+  set -e
+  exec '${notifier-exporter:wrapper}' --transaction-id "$('{{ coreutils }}/bin/date' +%s)"
+
+[sbe-last-backup]
+recipe = slapos.recipe.template:jinja2
+output = ${directory:bin}/sbe-last-backup
+mode = 700
+inline =
+  #!{{ dash }}/bin/dash
+  set -e
+  export PATH='{{ coreutils }}/bin'
+  DUMP='${directory:backup}/mariadb.sql.gz'
+  if [ -f "$DUMP" ]; then
+    echo "Last export dump: $(stat -c '%y (%s bytes)' "$DUMP")"
+  else
+    echo "Last export dump: none ($DUMP not found)"
+  fi
+  LOG='${notifier-exporter:log-file}'
+  if [ -s "$LOG" ]; then
+    echo "Last exporter notification: $(tail -n 1 "$LOG")"
+  else
+    echo "Last exporter notification: none"
+  fi
+
+[publish-connection-information]
+<= resilient-publish-connection-parameter
+monitor-base-url = ${monitor-publish:monitor-base-url}
+monitor-setup-url = ${monitor-publish:monitor-setup-url}
