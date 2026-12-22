@@ -1,0 +1,156 @@
+[buildout]
+extends =
+  {{ pbsready_import_cfg }}
+
+parts +=
+  postgresql
+  postgresql-binary-link
+  sbe-restore
+  sbe-last-backup
+
+eggs-directory = {{ eggs_directory }}
+develop-eggs-directory = {{ develop_eggs_directory }}
+offline = true
+
+[slap-parameter]
+namebase = {{ slapparameter_dict.get('namebase', 'sbe') }}
+
+[resilient-publish-connection-parameter]
+monitor-base-url = ${monitor-publish-parameters:monitor-base-url}
+monitor-url = ${monitor-publish-parameters:monitor-url}
+monitor-user = ${monitor-publish-parameters:monitor-user}
+monitor-password = ${monitor-publish-parameters:monitor-password}
+
+[directory]
+etc = ${rootdirectory:etc}
+bin = ${rootdirectory:bin}
+srv = ${rootdirectory:srv}
+var = ${rootdirectory:var}
+run = ${basedirectory:run}
+log = ${basedirectory:log}
+services = ${basedirectory:services}
+tmp = ${:srv}/tmp
+sbe-instance = ${:srv}/sbe
+
+# PostgreSQL backup instance
+
+[postgresql-password]
+recipe = slapos.cookbook:generate.password
+
+[postgresql-address]
+recipe = slapos.cookbook:free_port
+minimum = 5432
+maximum = 5452
+ip = {{ (ipv4 | list)[0] }}
+
+[postgresql]
+recipe = slapos.cookbook:postgres
+bin = {{ postgresql_location }}/bin/
+services = ${directory:services}
+dbname = sbe
+superuser = sbe
+password = ${postgresql-password:passwd}
+pgdata-directory = ${directory:srv}/postgresql
+
+ipv4 = ${postgresql-address:ip}
+# disable listening on ipv6
+ipv6 =
+port = ${postgresql-address:port}
+
+[postgresql-binary-link]
+recipe = slapos.cookbook:symbolic.link
+target-directory = ${directory:bin}
+link-binary = ${postgresql:bin}/postgres ${postgresql:bin}/psql
+
+[importer]
+wrapper = ${sbe-import-script:output}
+
+[sbe-import-script]
+recipe = slapos.recipe.template:jinja2
+output = ${directory:bin}/sbe-import-script
+mode = 700
+inline =
+  #!{{ dash }}/bin/dash
+  set -e
+  export PATH='{{ coreutils }}/bin:{{ gzip_location }}/bin'
+  DUMP='${directory:backup}/postgres.sql.gz'
+  if [ ! -f "$DUMP" ]; then
+    echo "No postgres.sql.gz dump found yet in ${directory:backup}"
+    exit 0
+  fi
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    if '{{ postgresql_location }}/bin/pg_isready' -h '${postgresql:ipv4}' -p '${postgresql:port}' -U '${postgresql:superuser}' >/dev/null 2>&1; then
+      break
+    fi
+    sleep 1
+  done
+  gzip -dc "$DUMP" \
+    | PGPASSWORD='${postgresql:password}' '{{ postgresql_location }}/bin/psql' \
+      -v ON_ERROR_STOP=1 \
+      -h '${postgresql:ipv4}' -p '${postgresql:port}' -U '${postgresql:superuser}' \
+      -d '${postgresql:dbname}'
+
+  DATA_ARCHIVE='${directory:backup}/sbe-data.tar.gz'
+  if [ -f "$DATA_ARCHIVE" ]; then
+    STAGE='${directory:tmp}/sbe-restore-tmp'
+    rm -rf "$STAGE"
+    mkdir -p "$STAGE" '${directory:sbe-instance}'
+    '{{ tar_location }}/bin/tar' -C "$STAGE" -xzf "$DATA_ARCHIVE"
+    for dir in data whoosh; do
+      if [ -d "$STAGE/$dir" ]; then
+        rm -rf "${directory:sbe-instance}/$dir.old"
+        if [ -d "${directory:sbe-instance}/$dir" ]; then
+          mv "${directory:sbe-instance}/$dir" "${directory:sbe-instance}/$dir.old"
+        fi
+        mv "$STAGE/$dir" "${directory:sbe-instance}/$dir"
+        rm -rf "${directory:sbe-instance}/$dir.old"
+      fi
+    done
+    rm -rf "$STAGE"
+  fi
+
+  date -Iseconds > '${directory:srv}/last_restore'
+
+[sbe-restore]
+recipe = slapos.recipe.template:jinja2
+output = ${directory:bin}/sbe-restore
+mode = 700
+inline =
+  #!{{ dash }}/bin/dash
+  set -e
+  exec '${sbe-import-script:output}'
+
+[sbe-last-backup]
+recipe = slapos.recipe.template:jinja2
+output = ${directory:bin}/sbe-last-backup
+mode = 700
+inline =
+  #!{{ dash }}/bin/dash
+  set -e
+  export PATH='{{ coreutils }}/bin'
+  DUMP='${directory:backup}/postgres.sql.gz'
+  if [ -f "$DUMP" ]; then
+    echo "Last received DB dump: $(stat -c '%y (%s bytes)' "$DUMP")"
+  else
+    echo "Last received DB dump: none ($DUMP not found)"
+  fi
+  DATA='${directory:backup}/sbe-data.tar.gz'
+  if [ -f "$DATA" ]; then
+    echo "Last received data archive: $(stat -c '%y (%s bytes)' "$DATA")"
+  else
+    echo "Last received data archive: none ($DATA not found)"
+  fi
+  MARKER='${directory:srv}/last_restore'
+  if [ -f "$MARKER" ]; then
+    echo "Last SBE restore: $(cat "$MARKER")"
+  else
+    echo "Last SBE restore: never"
+  fi
+  DIFF='${basedirectory:backup}/backup.diff'
+  if [ -f "$DIFF" ]; then
+    if [ "$(wc -l < "$DIFF")" -eq 0 ]; then
+      echo "Backup integrity: OK"
+    else
+      echo "Backup integrity: MISMATCH (see $DIFF)"
+    fi
+  fi
