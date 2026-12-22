@@ -211,14 +211,14 @@ wrapper-path = ${directory:bin}/sbe-flask
 [sbe-initdb]
 <= sbe-wrapper
 command-line =
-  {{ parameter_dict['dash'] }}/bin/dash -c "cd {{parameter_dict['sbe_path']}} && {{parameter_dict['flask']}} initdb"
+  {{ parameter_dict['dash'] }}/bin/dash -c "cd {{parameter_dict['sbe_path']}} && {{parameter_dict['flask']}} preparedb"
 wrapper-path = ${directory:services}/sbe_initdb
 
 
 [sbe-create-admin]
 <= sbe-wrapper
 command-line =
-  {{ parameter_dict['dash'] }}/bin/dash -c "cd {{parameter_dict['sbe_path']}} && {{parameter_dict['flask']}} createuser --role admin --name admin ${sbe-admin:mail} ${sbe-admin:passwd}"
+  {{ parameter_dict['dash'] }}/bin/dash -c "cd {{parameter_dict['sbe_path']}} && SBE_PASSWORD='${sbe-admin:passwd}' {{parameter_dict['flask']}} createuser --role admin --name admin ${sbe-admin:mail}"
 wrapper-path = ${directory:services}/sbe_create_admin
 
 
